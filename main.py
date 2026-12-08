@@ -14,14 +14,16 @@ Run:  .venv/bin/python main.py   (or use the desktop icon, see install_launcher.
 """
 import io
 import json
+import glob
 import os
+import socket
 import subprocess
 import threading
 import time
 import tkinter as tk
 import urllib.request
 from datetime import datetime
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -32,6 +34,7 @@ from drive_tab import DriveTab
 from lidar.guard import ObstacleGuard
 from lidar.tmini import TMiniLidar
 from lidar_tab import LidarTab
+from voice import VoiceModule, VoiceTab
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BRIDGE_URL = "http://localhost:8080"
@@ -179,7 +182,7 @@ class CameraTab(tk.Frame):
         ttk.Button(bar, text="📁 Open snapshots", command=self.open_folder).pack(side="right")
         ttk.Button(bar, text="📷 Snapshot", command=self.snapshot).pack(side="right", padx=6)
 
-        self.after(30, self.update_frame)
+        self.after(25, self.update_frame)
 
     def update_frame(self):
         jpeg, frame_id = self.stream.latest()
@@ -201,7 +204,7 @@ class CameraTab(tk.Frame):
             self.info.configure(text=f"● Live   {self.stream.fps():.1f} fps", fg=OK)
         else:
             self.info.configure(text="● No video — see Status panel", fg=BAD)
-        self.after(30, self.update_frame)
+        self.after(25, self.update_frame)
 
     def snapshot(self):
         jpeg, _ = self.stream.latest()
@@ -256,8 +259,14 @@ class App(tk.Tk):
         except Exception:
             pass
         self.guard = ObstacleGuard(self.lidar, self.settings)
+        self.voice = VoiceModule(self.settings["voice_port"])
         self.drive = BleDrive(self.settings["bot_ble_address"])
         self.drive.guard = self.guard
+        self.voice_enabled = tk.BooleanVar(value=bool(self.settings["voice_driving"]))
+        self.voice_action = "stop"
+        self.voice.set_command_callback(self.voice_command_received)
+        if self.voice_enabled.get():
+            self.drive.connect()
         self._build_sidebar()
 
         self.tabs = tabs = ttk.Notebook(self)
@@ -269,9 +278,12 @@ class App(tk.Tk):
         tabs.add(self.drive_tab, text="🕹  Drive")
         self.lidar_tab = LidarTab(tabs, self)
         tabs.add(self.lidar_tab, text="📡  LiDAR")
+        self.voice_tab = VoiceTab(tabs, self)
+        tabs.add(self.voice_tab, text="🎙  Voice")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.after(500, self.refresh_status)
+        self.after(100, self.voice_tick)
 
     def _build_sidebar(self):
         side = tk.Frame(self, bg=PANEL, width=240)
@@ -291,8 +303,20 @@ class App(tk.Tk):
             row.pack(fill="x", padx=12, pady=3)
             self.rows[key] = row
 
+        ttk.Button(side, text="📶 Configure Pi Wi-Fi",
+                   command=self.open_pi_wifi_setup).pack(fill="x", padx=12, pady=(16, 4))
+        ttk.Button(side, text="📷 Configure camera Wi-Fi",
+                   command=self.open_camera_wifi_setup).pack(fill="x", padx=12, pady=(4, 4))
+        ttk.Button(side, text="📡 Configure LiDAR ESP32",
+                   command=self.open_lidar_wifi_setup).pack(fill="x", padx=12, pady=(4, 4))
+        ttk.Button(side, text="🎙 Open voice window",
+                   command=self.open_voice_window).pack(fill="x", padx=12, pady=(4, 4))
+        ttk.Button(side, text="🔄 Refresh Bluetooth",
+                   command=self.refresh_bluetooth).pack(fill="x", padx=12, pady=(4, 4))
+        ttk.Button(side, text="🔌 Disconnect Bluetooth",
+                   command=self.disconnect_bluetooth).pack(fill="x", padx=12, pady=(4, 4))
         ttk.Button(side, text="↻ Restart camera services",
-                   command=self.restart_services).pack(fill="x", padx=12, pady=(16, 4))
+                   command=self.restart_services).pack(fill="x", padx=12, pady=(4, 4))
         self.msg = tk.Label(side, bg=PANEL, fg=DIM, font=("Sans", 9), wraplength=210,
                             justify="left")
         self.msg.pack(anchor="w", padx=12)
@@ -314,6 +338,51 @@ class App(tk.Tk):
             self.rows["bot"].set(DIM, "not connected")
         self.after(1000, self.refresh_status)
 
+    def set_voice_driving(self):
+        enabled = self.voice_enabled.get()
+        self.settings["voice_driving"] = enabled
+        self.save_settings()
+        if enabled:
+            self.voice_action = "stop"
+            self.drive.connect()
+        else:
+            self.stop_voice_driving()
+
+    def stop_voice_driving(self):
+        self.voice_action = "stop"
+        self.disable_autopilot_driving()
+        self.drive.stop()
+
+    def voice_command_received(self, command_id):
+        self.after(0, lambda: self._voice_command_received(command_id))
+
+    def _voice_command_received(self, command_id):
+        if command_id in ("001", "002", "003"):
+            self.stop_voice_driving()
+            return
+        if not self.voice_enabled.get():
+            return
+        actions = {
+            "004": "forward",
+            "005": "backward",
+            "006": "left",
+            "007": "right",
+            "008": "spin_left",
+            "009": "spin_right",
+        }
+        action = actions.get(command_id)
+        if action:
+            self.voice_action = action
+
+    def voice_tick(self):
+        if self.voice_enabled.get() and self.voice_action != "stop":
+            if self.drive.connected:
+                self.drive.send(self.voice_action)
+            else:
+                self.voice_action = "stop"
+                self.drive.stop()
+        self.after(100, self.voice_tick)
+
     def save_settings(self):
         settings.save(self.settings)
 
@@ -328,7 +397,317 @@ class App(tk.Tk):
         self.disable_autopilot_driving()
         if hasattr(self, "lidar"):
             self.lidar.stop()  # its worker sends the LiDAR's stop-scan command
+        if hasattr(self, "voice"):
+            self.stop_voice_driving()
+            self.voice_enabled.set(False)
+            self.voice.stop()
         self.after(400, self.destroy)  # give the workers time to send their final STOPs
+
+    def _nearby_wifi_networks(self):
+        try:
+            res = subprocess.run(["nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"],
+                                 capture_output=True, text=True, timeout=15)
+            return sorted({line.strip() for line in res.stdout.splitlines()
+                           if line.strip()}, key=str.casefold)
+        except Exception:
+            return []
+
+    def open_pi_wifi_setup(self):
+        window = tk.Toplevel(self)
+        window.title("Configure Raspberry Pi Wi-Fi")
+        window.geometry("460x270")
+        window.minsize(430, 260)
+        window.configure(bg=BG)
+
+        tk.Label(window, text="Raspberry Pi Network", bg=BG, fg=FG,
+                 font=("Sans", 14, "bold")).pack(anchor="w", padx=16, pady=(14, 10))
+        form = tk.Frame(window, bg=BG)
+        form.pack(fill="x", padx=16)
+
+        tk.Label(form, text="Wi-Fi name", bg=BG, fg=FG).grid(row=0, column=0, sticky="w")
+        networks = self._nearby_wifi_networks()
+        ssid_var = tk.StringVar()
+        ssid_combo = ttk.Combobox(form, textvariable=ssid_var, values=networks,
+                                  state="normal", width=30)
+        ssid_combo.grid(row=0, column=1, padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Wi-Fi password", bg=BG, fg=FG).grid(row=1, column=0, sticky="w")
+        password_var = tk.StringVar()
+        ttk.Entry(form, textvariable=password_var, width=32, show="*").grid(
+            row=1, column=1, padx=(10, 0), pady=4)
+
+        hidden_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(form, text="Hidden network", variable=hidden_var,
+                       bg=BG, fg=FG, selectcolor="#3a3a3a", activebackground=BG,
+                       activeforeground=FG).grid(row=2, column=1, sticky="w", pady=4)
+
+        status = tk.Label(window, text="", bg=BG, fg=DIM, wraplength=420,
+                          justify="left")
+        status.pack(fill="x", padx=16, pady=(8, 4))
+
+        def connect():
+            ssid = ssid_var.get().strip()
+            password = password_var.get()
+            if not ssid:
+                status.configure(text="Wi-Fi name is required.", fg=BAD)
+                return
+            connect_button.configure(state="disabled")
+            status.configure(text="Connecting Raspberry Pi…", fg=WARN)
+
+            def work():
+                cmd = ["nmcli", "radio", "wifi", "on"]
+                subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                cmd = ["nmcli", "-w", "30", "device", "wifi", "connect", ssid,
+                       "ifname", "wlan0"]
+                if password:
+                    cmd.extend(["password", password])
+                if hidden_var.get():
+                    cmd.extend(["hidden", "yes"])
+                try:
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+                    ok = res.returncode == 0
+                    text = res.stdout.strip() if ok else (res.stderr.strip() or "Wi-Fi connection failed.")
+                    self.after(0, lambda: (
+                        status.configure(text=text[-420:], fg=OK if ok else BAD),
+                        connect_button.configure(state="normal"),
+                        messagebox.showinfo("Pi Wi-Fi", "Raspberry Pi Wi-Fi connected.")
+                        if ok else messagebox.showerror("Pi Wi-Fi", text[-420:]),
+                    ))
+                except Exception as e:
+                    self.after(0, lambda: (
+                        status.configure(text=f"Wi-Fi connection failed: {e}", fg=BAD),
+                        connect_button.configure(state="normal"),
+                        messagebox.showerror("Pi Wi-Fi", str(e)),
+                    ))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        connect_button = ttk.Button(window, text="Connect Pi", command=connect)
+        connect_button.pack(side="right", padx=16, pady=(8, 14))
+
+    def open_lidar_wifi_setup(self):
+        window = tk.Toplevel(self)
+        window.title("Configure LiDAR ESP32")
+        window.geometry("500x390")
+        window.minsize(470, 360)
+        window.configure(bg=BG)
+
+        tk.Label(window, text="LiDAR ESP32 2.4 GHz Wi-Fi", bg=BG, fg=FG,
+                 font=("Sans", 14, "bold")).pack(anchor="w", padx=16, pady=(14, 10))
+        form = tk.Frame(window, bg=BG)
+        form.pack(fill="x", padx=16)
+
+        tk.Label(form, text="USB port", bg=BG, fg=FG).grid(row=0, column=0, sticky="w")
+        ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+        port_var = tk.StringVar(value=self.settings.get("lidar_esp32_port") or
+                                (ports[0] if ports else "/dev/ttyUSB0"))
+        ttk.Combobox(form, textvariable=port_var, values=ports,
+                     state="normal", width=32).grid(row=0, column=1, padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Board FQBN", bg=BG, fg=FG).grid(row=1, column=0, sticky="w")
+        fqbn_var = tk.StringVar(value=self.settings.get("lidar_esp32_fqbn") or
+                                "esp32:esp32:esp32")
+        ttk.Entry(form, textvariable=fqbn_var, width=34).grid(row=1, column=1,
+                                                               padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Wi-Fi name", bg=BG, fg=FG).grid(row=2, column=0, sticky="w")
+        ssid_var = tk.StringVar()
+        ttk.Combobox(form, textvariable=ssid_var,
+                     values=self._nearby_wifi_networks(), state="normal",
+                     width=32).grid(row=2, column=1, padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Wi-Fi password", bg=BG, fg=FG).grid(row=3, column=0, sticky="w")
+        password_var = tk.StringVar()
+        ttk.Entry(form, textvariable=password_var, width=34, show="*").grid(
+            row=3, column=1, padx=(10, 0), pady=4)
+
+        tk.Label(form, text="LiDAR ESP32 IP", bg=BG, fg=FG).grid(row=4, column=0, sticky="w")
+        lidar_ip = ""
+        current = str(self.settings.get("lidar_port") or "")
+        if current.startswith("socket://"):
+            lidar_ip = current[len("socket://"):].rsplit(":", 1)[0]
+        ip_var = tk.StringVar(value=lidar_ip)
+        ttk.Entry(form, textvariable=ip_var, width=34).grid(row=4, column=1,
+                                                             padx=(10, 0), pady=4)
+
+        status = tk.Label(window, text="This compile/upload will close the LiDAR ESP32 serial port.",
+                          bg=BG, fg=DIM, wraplength=450, justify="left")
+        status.pack(fill="x", padx=16, pady=(10, 4))
+
+        def configure():
+            ssid = ssid_var.get().strip()
+            password = password_var.get()
+            port = port_var.get().strip()
+            fqbn = fqbn_var.get().strip()
+            lidar_ip_value = ip_var.get().strip()
+            if not ssid or not password or not port or not fqbn:
+                status.configure(text="Wi-Fi name, password, port, and board FQBN are required.", fg=BAD)
+                return
+
+            configure_button.configure(state="disabled")
+            status.configure(text="Compiling and uploading LiDAR ESP32 firmware…", fg=WARN)
+
+            def work():
+                try:
+                    res = subprocess.run([
+                        "python3", os.path.join(APP_DIR, "tools", "configure_lidar_esp32.py"),
+                        "--ssid", ssid, "--password", password,
+                        "--port", port, "--fqbn", fqbn,
+                    ], capture_output=True, text=True, timeout=180)
+                    ok = res.returncode == 0
+                    text = (res.stdout.strip() or "LiDAR ESP32 configured.") if ok \
+                        else (res.stderr.strip() or "LiDAR ESP32 upload failed.")
+                    if ok:
+                        self.settings["lidar_esp32_port"] = port
+                        self.settings["lidar_esp32_fqbn"] = fqbn
+                        if lidar_ip_value:
+                            self.settings["lidar_port"] = f"socket://{lidar_ip_value}:8888"
+                            self.lidar.port = self.settings["lidar_port"]
+                        self.save_settings()
+                    self.after(0, lambda: (
+                        status.configure(text=text[-500:], fg=OK if ok else BAD),
+                        configure_button.configure(state="normal"),
+                        messagebox.showinfo("LiDAR ESP32", "LiDAR ESP32 firmware configured and uploaded.")
+                        if ok else messagebox.showerror("LiDAR ESP32", text[-500:]),
+                    ))
+                except Exception as e:
+                    self.after(0, lambda: (
+                        status.configure(text=f"LiDAR ESP32 configuration failed: {e}", fg=BAD),
+                        configure_button.configure(state="normal"),
+                        messagebox.showerror("LiDAR ESP32", str(e)),
+                    ))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        configure_button = ttk.Button(window, text="Compile and upload",
+                                      command=configure)
+        configure_button.pack(side="right", padx=16, pady=(8, 14))
+
+    def _local_ip(self):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(("10.0.0.1", 80))
+            return sock.getsockname()[0]
+        except OSError:
+            try:
+                return socket.gethostbyname(socket.gethostname())
+            except OSError:
+                return ""
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def open_camera_wifi_setup(self):
+        window = tk.Toplevel(self)
+        window.title("Configure Camera Wi-Fi")
+        window.geometry("460x310")
+        window.minsize(430, 300)
+        window.configure(bg=BG)
+
+        tk.Label(window, text="Camera 2.4 GHz Wi-Fi", bg=BG, fg=FG,
+                 font=("Sans", 14, "bold")).pack(anchor="w", padx=16, pady=(14, 10))
+
+        form = tk.Frame(window, bg=BG)
+        form.pack(fill="x", padx=16)
+
+        tk.Label(form, text="USB-TTL port", bg=BG, fg=FG).grid(row=0, column=0, sticky="w")
+        ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+        port_var = tk.StringVar(value=self.settings["camera_wifi_port"] or
+                                (ports[0] if ports else "/dev/ttyUSB0"))
+        ttk.Combobox(form, textvariable=port_var, values=ports,
+                     state="normal", width=30).grid(row=0, column=1, padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Wi-Fi name", bg=BG, fg=FG).grid(row=1, column=0, sticky="w")
+        ssid_var = tk.StringVar()
+        ttk.Entry(form, textvariable=ssid_var, width=32).grid(row=1, column=1,
+                                                               padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Wi-Fi password", bg=BG, fg=FG).grid(row=2, column=0, sticky="w")
+        password_var = tk.StringVar()
+        ttk.Entry(form, textvariable=password_var, width=32, show="*").grid(
+            row=2, column=1, padx=(10, 0), pady=4)
+
+        tk.Label(form, text="Pi IP address", bg=BG, fg=FG).grid(row=3, column=0, sticky="w")
+        ip_var = tk.StringVar(value=self._local_ip())
+        ttk.Entry(form, textvariable=ip_var, width=32).grid(row=3, column=1,
+                                                             padx=(10, 0), pady=4)
+
+        self.msg.configure(text="")
+        status = tk.Label(window, text="", bg=BG, fg=DIM, wraplength=420,
+                          justify="left")
+        status.pack(fill="x", padx=16, pady=(8, 4))
+
+        def configure():
+            ssid = ssid_var.get().strip()
+            password = password_var.get()
+            host_ip = ip_var.get().strip()
+            port = port_var.get().strip()
+            if not ssid or not password or not host_ip or not port:
+                status.configure(text="All fields are required.", fg=BAD)
+                return
+
+            configure_button.configure(state="disabled")
+            status.configure(text="Programming the camera…", fg=WARN)
+
+            def work():
+                try:
+                    res = subprocess.run([
+                        "python3", os.path.join(APP_DIR, "tools", "camera_wifi_setup.py"),
+                        "--port", port, "--ssid", ssid, "--password", password,
+                        "--host-ip", host_ip,
+                    ], capture_output=True, text=True, timeout=30)
+                    ok = res.returncode == 0
+                    text = (res.stdout.strip() or "Camera configured.") if ok \
+                        else (res.stderr.strip() or "Camera configuration failed.")
+                    self.settings["camera_wifi_port"] = port
+                    self.save_settings()
+                    self.after(0, lambda: (
+                        status.configure(text=text[-420:], fg=OK if ok else BAD),
+                        configure_button.configure(state="normal"),
+                        messagebox.showinfo("Camera Wi-Fi", "Camera Wi-Fi configured. It will restart.")
+                        if ok else messagebox.showerror("Camera Wi-Fi", text[-420:]),
+                    ))
+                except Exception as e:
+                    self.after(0, lambda: (
+                        status.configure(text=f"Configuration failed: {e}", fg=BAD),
+                        configure_button.configure(state="normal"),
+                        messagebox.showerror("Camera Wi-Fi", str(e)),
+                    ))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        configure_button = ttk.Button(window, text="Configure camera",
+                                      command=configure)
+        configure_button.pack(side="right", padx=16, pady=(8, 14))
+
+    def open_voice_window(self):
+        window = tk.Toplevel(self)
+        window.title("Voice Control")
+        window.geometry("760x420")
+        window.minsize(600, 320)
+        window.configure(bg=BG)
+        VoiceTab(window, self).pack(fill="both", expand=True)
+
+    def refresh_bluetooth(self):
+        self.msg.configure(text="Refreshing Bluetooth…")
+        self.stop_voice_driving()
+        self.voice_enabled.set(False)
+        self.drive.refresh()
+
+        def finish():
+            self.msg.configure(text="Bluetooth refresh started.")
+
+        self.after(1200, finish)
+
+    def disconnect_bluetooth(self):
+        self.stop_voice_driving()
+        self.voice_enabled.set(False)
+        self.settings["voice_driving"] = False
+        self.save_settings()
+        self.drive.disconnect()
+        self.msg.configure(text="Bluetooth disconnected.")
 
     def restart_services(self):
         self.msg.configure(text="Restarting…")
