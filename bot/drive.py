@@ -58,7 +58,16 @@ class BleDrive:
         self.enabled = True
 
     def disconnect(self):
+        self.stop()
         self.enabled = False
+
+    def refresh(self):
+        """Restart BLE discovery and connection without changing persistent settings."""
+        want_enabled = self.enabled
+        self.stop()
+        self.disconnect()
+        if want_enabled:
+            self.connect()
 
     def send(self, cmd):
         """Request a movement. Accepts an action name or a vision Command.
